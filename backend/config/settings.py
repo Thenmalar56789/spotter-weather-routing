@@ -22,9 +22,7 @@ ALLOWED_HOSTS = [
     host.strip()
     for host in os.getenv(
         "ALLOWED_HOSTS",
-        "spotter-weather-routing-3owt.onrender.com",
-    "localhost",
-    "127.0.0.1",
+        "spotter-weather-routing-3owt.onrender.com,localhost,127.0.0.1"
     ).split(",")
     if host.strip()
 ]
@@ -115,8 +113,7 @@ CORS_ALLOWED_ORIGINS = [
     origin.strip()
     for origin in os.getenv(
         "CORS_ALLOWED_ORIGINS",
-        "http://localhost:5173",
-        "https://spotter-weather-routing-lime.vercel.app",
+        "http://localhost:5173,https://spotter-weather-routing-lime.vercel.app"
     ).split(",")
     if origin.strip()
 ]
@@ -126,7 +123,7 @@ CSRF_TRUSTED_ORIGINS = [
     origin.strip()
     for origin in os.getenv(
         "CSRF_TRUSTED_ORIGINS",
-        "https://spotter-weather-routing-lime.vercel.app",
+        "https://spotter-weather-routing-lime.vercel.app"
     ).split(",")
     if origin.strip()
 ]
