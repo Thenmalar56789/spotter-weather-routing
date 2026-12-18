@@ -113,9 +113,15 @@ CORS_ALLOWED_ORIGINS = [
     origin.strip()
     for origin in os.getenv(
         "CORS_ALLOWED_ORIGINS",
-        "http://localhost:5173,https://spotter-weather-routing-lime.vercel.app"
+        "http://localhost:5173,"
+        "http://127.0.0.1:5173,"
+        "https://spotter-weather-routing-lime.vercel.app"
     ).split(",")
     if origin.strip()
+]
+
+CORS_ALLOWED_ORIGIN_REGEXES = [
+    r"^https://spotter-weather-routing-[a-z0-9-]+-spotter-4316\.vercel\.app$",
 ]
 
 # CSRF trusted origins
