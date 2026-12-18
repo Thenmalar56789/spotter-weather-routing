@@ -1,0 +1,21 @@
+# Environment variables
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+db.sqlite3
+
+# React
+node_modules/
+build/
+dist/
+
+# Editor
+.vscode/
