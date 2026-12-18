@@ -1,12 +1,15 @@
 import requests
+import time
+import hashlib
+import json
 
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+from django.core.cache import cache
 
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
-# Reuse one HTTP session instead of creating a session per checkpoint.
 SESSION = requests.Session()
 
 SESSION.headers.update({
@@ -14,13 +17,12 @@ SESSION.headers.update({
 })
 
 REQUEST_TIMEOUT = (8, 25)
+CACHE_TIMEOUT = 1800
+MAX_RETRIES = 3
 
 
 def normalize_departure_datetime(departure_datetime):
-    """
-    Convert departure datetime into an aware datetime.
-    Naive datetimes from the frontend are treated as India local time.
-    """
+    """Convert departure datetime into an aware datetime."""
 
     if departure_datetime is None:
         departure_datetime = datetime.now(
@@ -33,6 +35,69 @@ def normalize_departure_datetime(departure_datetime):
         )
 
     return departure_datetime
+
+
+def fetch_weather(params):
+    """Fetch weather with caching and controlled retries."""
+
+    cache_key = "weather_" + hashlib.md5(
+        json.dumps(params, sort_keys=True).encode()
+    ).hexdigest()
+
+    cached_data = cache.get(cache_key)
+
+    if cached_data is not None:
+        return cached_data
+
+    for attempt in range(MAX_RETRIES + 1):
+
+        try:
+            response = SESSION.get(
+                OPEN_METEO_URL,
+                params=params,
+                timeout=REQUEST_TIMEOUT
+            )
+
+            if response.status_code == 429:
+
+                if attempt == MAX_RETRIES:
+                    response.raise_for_status()
+
+                retry_after = response.headers.get(
+                    "Retry-After"
+                )
+
+                wait_time = (
+                    min(int(retry_after), 10)
+                    if retry_after and retry_after.isdigit()
+                    else 2 ** attempt
+                )
+
+                time.sleep(wait_time)
+                continue
+
+            response.raise_for_status()
+
+            data = response.json()
+
+            cache.set(
+                cache_key,
+                data,
+                CACHE_TIMEOUT
+            )
+
+            return data
+
+        except requests.exceptions.RequestException as error:
+
+            if attempt == MAX_RETRIES:
+                raise ValueError(
+                    f"Weather API request failed: {error}"
+                )
+
+            time.sleep(2 ** attempt)
+
+    raise ValueError("Weather API request failed after retries.")
 
 
 def get_weather_for_checkpoints(
@@ -58,6 +123,7 @@ def get_weather_for_checkpoints(
     arrival_times = []
 
     for checkpoint in checkpoints:
+
         arrival = departure_datetime + timedelta(
             hours=float(checkpoint.get("eta_hours", 0))
         )
@@ -66,7 +132,6 @@ def get_weather_for_checkpoints(
             arrival.astimezone(timezone.utc)
         )
 
-    # Open-Meteo supports multiple comma-separated locations.
     latitudes = ",".join(
         str(checkpoint["latitude"])
         for checkpoint in checkpoints
@@ -80,7 +145,6 @@ def get_weather_for_checkpoints(
     params = {
         "latitude": latitudes,
         "longitude": longitudes,
-
         "hourly": (
             "temperature_2m,"
             "precipitation,"
@@ -89,32 +153,18 @@ def get_weather_for_checkpoints(
             "wind_speed_10m,"
             "wind_gusts_10m"
         ),
-
         "timezone": "UTC",
         "forecast_days": 16
     }
 
-    try:
-        response = SESSION.get(
-            OPEN_METEO_URL,
-            params=params,
-            timeout=REQUEST_TIMEOUT
-        )
+    data = fetch_weather(params)
 
-        response.raise_for_status()
-
-        data = response.json()
-
-    except requests.exceptions.RequestException as error:
-        raise ValueError(
-            f"Weather API request failed: {str(error)}"
-        )
-
-    # Multiple locations return a list of forecast objects.
     if isinstance(data, dict):
         location_data = [data]
+
     elif isinstance(data, list):
         location_data = data
+
     else:
         raise ValueError(
             "Unexpected response received from Open-Meteo."
@@ -167,6 +217,7 @@ def get_weather_for_checkpoints(
             )
 
         def get_value(key):
+
             values = hourly.get(key, [])
 
             if nearest_index < len(values):
@@ -202,9 +253,7 @@ def get_weather_for_checkpoint(
     eta_hours,
     departure_datetime=None
 ):
-    """
-    Backward-compatible single-checkpoint function.
-    """
+    """Backward-compatible single-checkpoint function."""
 
     checkpoint = {
         "latitude": latitude,
