@@ -128,7 +128,9 @@ def get_weather_for_checkpoints(
         for checkpoint in checkpoints
     )
 
-    start_date = departure_datetime.date()
+    start_date = (
+    departure_datetime - timedelta(days=1)
+).date()
 
     end_date = (
         departure_datetime + timedelta(days=3)
