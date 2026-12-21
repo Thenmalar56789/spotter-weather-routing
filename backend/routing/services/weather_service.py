@@ -1,5 +1,5 @@
-import os
 import requests
+import time
 import hashlib
 import json
 
@@ -8,13 +8,21 @@ from zoneinfo import ZoneInfo
 from django.core.cache import cache
 
 
-VISUAL_CROSSING_URL = (
-    "https://weather.visualcrossing.com/"
-    "VisualCrossingWebServices/rest/services/timelinemulti"
-)
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
-REQUEST_TIMEOUT = (5, 15)
+SESSION = requests.Session()
+
+SESSION.headers.update({
+    "User-Agent": "Spotter-Weather-Intelligence/1.0"
+})
+
+# Keep requests comfortably within Render's worker timeout.
+REQUEST_TIMEOUT = (3, 8)
+
 CACHE_TIMEOUT = 1800
+
+# At most two attempts for temporary network/server errors.
+MAX_RETRIES = 1
 
 
 def normalize_departure_datetime(departure_datetime):
@@ -34,9 +42,9 @@ def normalize_departure_datetime(departure_datetime):
 
 
 def fetch_weather(params):
-    """Fetch multiple-location weather with caching."""
+    """Fetch weather with caching and short, controlled retries."""
 
-    cache_key = "visual_weather_" + hashlib.md5(
+    cache_key = "weather_" + hashlib.md5(
         json.dumps(params, sort_keys=True).encode()
     ).hexdigest()
 
@@ -45,50 +53,59 @@ def fetch_weather(params):
     if cached_data is not None:
         return cached_data
 
-    api_key = os.environ.get("VISUAL_CROSSING_API_KEY")
+    for attempt in range(MAX_RETRIES + 1):
 
-    if not api_key:
-        raise ValueError(
-            "VISUAL_CROSSING_API_KEY is missing."
-        )
+        try:
+            response = SESSION.get(
+                OPEN_METEO_URL,
+                params=params,
+                timeout=REQUEST_TIMEOUT
+            )
 
-    request_params = {
-        **params,
-        "key": api_key,
-        "unitGroup": "metric",
-        "include": "hours",
-        "contentType": "json"
-    }
+            # Do not wait repeatedly when the provider rate-limits us.
+            if response.status_code == 429:
+                raise ValueError(
+                    "Open-Meteo rate limit reached. "
+                    "Please wait briefly and try again."
+                )
 
-    try:
-        response = requests.post(
-            VISUAL_CROSSING_URL,
-            data=request_params,
-            timeout=REQUEST_TIMEOUT
-        )
+            # Retry temporary server errors only.
+            if response.status_code >= 500:
 
-        response.raise_for_status()
-        data = response.json()
+                if attempt < MAX_RETRIES:
+                    time.sleep(1)
+                    continue
 
-    except requests.exceptions.RequestException as error:
-        raise ValueError(
-            f"Visual Crossing weather request failed: {error}"
-        )
+                response.raise_for_status()
 
-    except ValueError as error:
-        if "VISUAL_CROSSING_API_KEY" in str(error):
+            response.raise_for_status()
+
+            data = response.json()
+
+            cache.set(
+                cache_key,
+                data,
+                CACHE_TIMEOUT
+            )
+
+            return data
+
+        except ValueError:
             raise
-        raise ValueError(
-            f"Invalid weather API response: {error}"
-        )
 
-    cache.set(
-        cache_key,
-        data,
-        CACHE_TIMEOUT
+        except requests.exceptions.RequestException as error:
+
+            if attempt < MAX_RETRIES:
+                time.sleep(1)
+                continue
+
+            raise ValueError(
+                f"Weather API request failed: {str(error)}"
+            )
+
+    raise ValueError(
+        "Weather API request failed after retries."
     )
-
-    return data
 
 
 def get_weather_for_checkpoints(
@@ -96,9 +113,9 @@ def get_weather_for_checkpoints(
     departure_datetime=None
 ):
     """
-    Fetch hourly weather for multiple checkpoints.
+    Fetch weather for multiple checkpoints in one API request.
 
-    Each checkpoint contains:
+    Each checkpoint must contain:
         latitude
         longitude
         eta_hours
@@ -123,101 +140,88 @@ def get_weather_for_checkpoints(
             arrival.astimezone(timezone.utc)
         )
 
-    locations = "|".join(
-        f'{checkpoint["latitude"]},{checkpoint["longitude"]}'
+    latitudes = ",".join(
+        str(checkpoint["latitude"])
         for checkpoint in checkpoints
     )
 
-    start_date = (
-    departure_datetime - timedelta(days=1)
-).date()
-
-    end_date = (
-        departure_datetime + timedelta(days=3)
-    ).date()
+    longitudes = ",".join(
+        str(checkpoint["longitude"])
+        for checkpoint in checkpoints
+    )
 
     params = {
-        "locations": locations,
-        "datestart": start_date.isoformat(),
-        "dateend": end_date.isoformat()
+        "latitude": latitudes,
+        "longitude": longitudes,
+
+        "hourly": (
+            "temperature_2m,"
+            "precipitation,"
+            "rain,"
+            "snowfall,"
+            "wind_speed_10m,"
+            "wind_gusts_10m"
+        ),
+
+        "timezone": "UTC",
+
+        # Three days are sufficient for the intended 0–48h
+        # trip forecast and reduce response size substantially.
+        "forecast_days": 3
     }
 
     data = fetch_weather(params)
 
-    location_data = data.get("locations", [])
+    if isinstance(data, dict):
+        location_data = [data]
+
+    elif isinstance(data, list):
+        location_data = data
+
+    else:
+        raise ValueError(
+            "Unexpected response received from Open-Meteo."
+        )
 
     if len(location_data) != len(checkpoints):
         raise ValueError(
-            "Visual Crossing returned an unexpected number "
-            "of checkpoint locations."
+            "Weather API returned an unexpected number of locations."
         )
 
     results = []
 
     for index, location_weather in enumerate(location_data):
 
-        days = location_weather.get("days", [])
+        hourly = location_weather.get("hourly", {})
+        forecast_times = hourly.get("time", [])
 
-        hours = []
-
-        for day in days:
-            hours.extend(day.get("hours", []))
-
-        if not hours:
+        if not forecast_times:
             raise ValueError(
                 f"No hourly weather data for checkpoint {index + 1}."
             )
 
-        location_timezone = location_weather.get("timezone")
-
-        if not location_timezone:
-            raise ValueError(
-                f"Timezone missing for checkpoint {index + 1}."
+        forecast_datetimes = [
+            datetime.fromisoformat(value).replace(
+                tzinfo=timezone.utc
             )
+            for value in forecast_times
+        ]
 
-        local_timezone = ZoneInfo(location_timezone)
+        arrival_time = arrival_times[index]
 
-        arrival_local = arrival_times[index].astimezone(
-            local_timezone
-        )
-
-        forecast_records = []
-
-        for hour in hours:
-
-            timestamp = hour.get("datetimeEpoch")
-
-            if timestamp is not None:
-                forecast_time = datetime.fromtimestamp(
-                    timestamp,
-                    tz=timezone.utc
-                )
-            else:
-                local_time = datetime.fromisoformat(
-                    hour["datetime"]
-                )
-
-                forecast_time = local_time.replace(
-                    tzinfo=local_timezone
-                ).astimezone(timezone.utc)
-
-            forecast_records.append(
-                (forecast_time, hour)
-            )
-
-        nearest_time, nearest_hour = min(
-            forecast_records,
-            key=lambda record: abs(
+        nearest_index = min(
+            range(len(forecast_datetimes)),
+            key=lambda i: abs(
                 (
-                    record[0] - arrival_times[index]
+                    forecast_datetimes[i] - arrival_time
                 ).total_seconds()
             )
         )
 
+        forecast_time = forecast_datetimes[nearest_index]
+
         difference = abs(
-            (
-                nearest_time - arrival_times[index]
-            ).total_seconds()
+            (forecast_time - arrival_time).total_seconds()
         )
 
         if difference > 3600:
@@ -225,35 +229,30 @@ def get_weather_for_checkpoints(
                 f"No suitable forecast for checkpoint {index + 1}."
             )
 
-        precipitation = nearest_hour.get("precip") or 0
+        def get_value(key):
 
-        precipitation_types = (
-            nearest_hour.get("preciptype") or []
-        )
+            values = hourly.get(key, [])
 
-        rain = (
-            precipitation
-            if "rain" in precipitation_types
-            else 0
-        )
+            if nearest_index < len(values):
+                return values[nearest_index]
 
-        snowfall = nearest_hour.get("snow") or 0
+            return None
 
         weather = {
-            "forecast_time": nearest_time.isoformat(),
-            "arrival_time": arrival_times[index].isoformat(),
+            "forecast_time": forecast_time.isoformat(),
+            "arrival_time": arrival_time.isoformat(),
 
-            "temperature_c": nearest_hour.get("temp"),
+            "temperature_c": get_value("temperature_2m"),
 
-            "precipitation_mm": precipitation,
-            "rain_mm": rain,
-            "snowfall_cm": snowfall,
+            "precipitation_mm": get_value("precipitation"),
+            "rain_mm": get_value("rain"),
+            "snowfall_cm": get_value("snowfall"),
 
-            "rain_mm_per_hour": rain,
-            "snowfall_cm_per_hour": snowfall,
+            "rain_mm_per_hour": get_value("rain"),
+            "snowfall_cm_per_hour": get_value("snowfall"),
 
-            "wind_speed_kmh": nearest_hour.get("windspeed"),
-            "wind_gusts_kmh": nearest_hour.get("windgust")
+            "wind_speed_kmh": get_value("wind_speed_10m"),
+            "wind_gusts_kmh": get_value("wind_gusts_10m")
         }
 
         results.append(weather)

@@ -1,75 +1,54 @@
-import os
 import requests
-import hashlib
-import json
 
 from datetime import datetime, timedelta, timezone
-from django.core.cache import cache
+from zoneinfo import ZoneInfo
 
 
-VISUAL_CROSSING_URL = (
-    "https://weather.visualcrossing.com/"
-    "VisualCrossingWebServices/rest/services/timelinemulti"
-)
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
-REQUEST_TIMEOUT = (5, 15)
-CACHE_TIMEOUT = 900
+SESSION = requests.Session()
 
 
 def get_radar_forecast(checkpoints):
     """
     Fetch a 48-hour hourly weather forecast for multiple
-    route checkpoints using Visual Crossing.
+    route checkpoints using one Open-Meteo request.
     """
 
     if not checkpoints:
         return []
 
-    api_key = os.environ.get("VISUAL_CROSSING_API_KEY")
-
-    if not api_key:
-        raise ValueError(
-            "VISUAL_CROSSING_API_KEY is missing."
-        )
-
-    locations = "|".join(
-        f'{point["latitude"]},{point["longitude"]}'
+    latitudes = ",".join(
+        str(point["latitude"])
         for point in checkpoints
     )
 
-    now = datetime.now(timezone.utc)
-    end_time = now + timedelta(hours=48)
+    longitudes = ",".join(
+        str(point["longitude"])
+        for point in checkpoints
+    )
 
     params = {
-        "locations": locations,
-        "datestart": now.date().isoformat(),
-        "dateend": (end_time.date() + timedelta(days=1)).isoformat(),
-        "key": api_key,
-        "unitGroup": "metric",
-        "include": "hours",
-        "contentType": "json"
+        "latitude": latitudes,
+        "longitude": longitudes,
+        "hourly": (
+            "temperature_2m,"
+            "precipitation,"
+            "rain,"
+            "snowfall,"
+            "wind_speed_10m,"
+            "wind_direction_10m,"
+            "wind_gusts_10m"
+        ),
+        "forecast_days": 3,
+        "timezone": "UTC"
     }
 
-    cache_key = "radar_weather_" + hashlib.md5(
-        json.dumps(
-            {
-                "locations": locations,
-                "date": now.date().isoformat()
-            },
-            sort_keys=True
-        ).encode()
-    ).hexdigest()
-
-    cached_data = cache.get(cache_key)
-
-    if cached_data is not None:
-        return cached_data
-
     try:
-        response = requests.post(
-            VISUAL_CROSSING_URL,
-            data=params,
-            timeout=REQUEST_TIMEOUT
+        response = SESSION.get(
+            OPEN_METEO_URL,
+            params=params,
+            timeout=(8, 25)
         )
 
         response.raise_for_status()
@@ -80,74 +59,59 @@ def get_radar_forecast(checkpoints):
             f"Weather radar API failed: {str(error)}"
         )
 
-    locations_data = data.get("locations", [])
+    if isinstance(data, dict):
+        locations = [data]
+    elif isinstance(data, list):
+        locations = data
+    else:
+        raise ValueError("Invalid weather forecast response.")
 
-    if len(locations_data) != len(checkpoints):
+    if len(locations) != len(checkpoints):
         raise ValueError(
             "Weather forecast location count mismatch."
         )
 
+    now = datetime.now(timezone.utc)
+    end_time = now + timedelta(hours=48)
+
     results = []
 
-    for index, location in enumerate(locations_data):
+    for index, location in enumerate(locations):
 
-        days = location.get("days", [])
-        hourly_records = []
+        hourly = location.get("hourly", {})
+        times = hourly.get("time", [])
 
-        for day in days:
-            hourly_records.extend(
-                day.get("hours", [])
-            )
+        if not times:
+            continue
 
         forecast = []
 
-        for hour in hourly_records:
+        for hour_index, time_string in enumerate(times):
 
-            timestamp = hour.get("datetimeEpoch")
-
-            if timestamp is not None:
-                forecast_time = datetime.fromtimestamp(
-                    timestamp,
-                    tz=timezone.utc
-                )
-            else:
-                continue
+            forecast_time = datetime.fromisoformat(
+                time_string
+            ).replace(tzinfo=timezone.utc)
 
             if not now <= forecast_time <= end_time:
                 continue
 
-            precipitation = hour.get("precip") or 0
+            def value(key):
+                values = hourly.get(key, [])
 
-            precipitation_types = (
-                hour.get("preciptype") or []
-            )
+                if hour_index < len(values):
+                    return values[hour_index]
 
-            rain = (
-                precipitation
-                if "rain" in precipitation_types
-                else 0
-            )
-
-            snowfall = hour.get("snow") or 0
+                return None
 
             forecast.append({
                 "time": forecast_time.isoformat(),
-
-                "temperature_c": hour.get("temp"),
-
-                "precipitation_mm": precipitation,
-
-                "rain_mm": rain,
-
-                "snowfall_cm": snowfall,
-
-                "wind_speed_kmh": hour.get("windspeed"),
-
-                "wind_direction_degrees": hour.get(
-                    "winddir"
-                ),
-
-                "wind_gusts_kmh": hour.get("windgust")
+                "temperature_c": value("temperature_2m"),
+                "precipitation_mm": value("precipitation"),
+                "rain_mm": value("rain"),
+                "snowfall_cm": value("snowfall"),
+                "wind_speed_kmh": value("wind_speed_10m"),
+                "wind_direction_degrees": value("wind_direction_10m"),
+                "wind_gusts_kmh": value("wind_gusts_10m")
             })
 
         results.append({
@@ -158,11 +122,5 @@ def get_radar_forecast(checkpoints):
             "longitude": checkpoints[index]["longitude"],
             "forecast": forecast
         })
-
-    cache.set(
-        cache_key,
-        results,
-        CACHE_TIMEOUT
-    )
 
     return results
