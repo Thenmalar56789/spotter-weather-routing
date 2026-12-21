@@ -10,7 +10,7 @@ import "mapbox-gl/dist/mapbox-gl.css";
 
 import API from "../services/api";
 
-mapboxgl.accessToken = import.meta.env.VITE_MAPBOX_TOKEN;
+mapboxgl.accessToken = import.meta.env.VITE_MAPBOX_ACCESS_TOKEN;
 
 const MAP_STYLES = {
     Streets: "mapbox://styles/mapbox/streets-v12",
